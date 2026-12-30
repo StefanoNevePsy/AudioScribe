@@ -12,6 +12,7 @@ import { getTheme, font, dayLabel, timeLabel, todayEyebrow, formatBytes } from '
 import {
   Engine, ENGINE_LABELS, DEFAULTS, Native, LocalAsr, localAsrEvents,
   AppUpdate, appUpdateEvents, errorMessage,
+  LocalModelId, LOCAL_MODELS, DEFAULT_LOCAL_MODEL, localModelName,
   transcribeWithGroq, transcribeWithGemini, transcribeLocally,
 } from './src/engines';
 import {
@@ -21,10 +22,14 @@ import {
 
 const ACTION_TRANSCRIBE_LATEST = 'com.audioscribe.glass.TRANSCRIBE_LATEST';
 
-type Item = { id: string; text: string; ts: number; engine?: Engine; date?: string };
+type Item = { id: string; text: string; ts: number; engine?: Engine; model?: string; date?: string };
 type View_ = 'history' | 'reader' | 'settings';
 type UpdateInfo = { available: boolean; current: string; version: string; size: number; sha256: string; notes: string };
-type LocalStatus = { installed: boolean; downloadedBytes: number; totalBytes: number };
+type LocalStatus = { id: LocalModelId; installed: boolean; downloading: boolean; downloadedBytes: number; totalBytes: number };
+
+// Le voci locali salvate prima della scelta del modello erano tutte Parakeet Ultra.
+const engineTag = (item: Item) =>
+  item.engine === 'local' ? localModelName(item.model) || 'Parakeet Ultra' : item.engine ? ENGINE_LABELS[item.engine].tag : '';
 
 // Le voci salvate dalle versioni precedenti non hanno `ts`: l'id e un Date.now().
 const itemTs = (item: Item) => item.ts || Number(item.id) || 0;
@@ -53,10 +58,11 @@ const AppInner = () => {
   const [geminiLang, setGeminiLang] = useState('auto'); // 'auto' | codice BCP-47
   const [geminiVocab, setGeminiVocab] = useState('');
 
-  // --- MODELLO LOCALE ---
-  const [localStatus, setLocalStatus] = useState<LocalStatus | null>(null);
-  const [downloading, setDownloading] = useState(false);
-  const [download, setDownload] = useState({ received: 0, total: 1, label: '' });
+  // --- MODELLI LOCALI ---
+  const [localModel, setLocalModel] = useState<LocalModelId>(DEFAULT_LOCAL_MODEL);
+  const [localStatus, setLocalStatus] = useState<LocalStatus[]>([]);
+  const [downloadingId, setDownloadingId] = useState<LocalModelId | null>(null);
+  const [download, setDownload] = useState({ id: '', received: 0, total: 1, label: '' });
 
   // --- AGGIORNAMENTI DELL'APP ---
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
@@ -123,6 +129,8 @@ const AppInner = () => {
       if (jsonHistory != null) setHistory(JSON.parse(jsonHistory));
       const savedProvider = await get('@provider');
       if (savedProvider === 'gemini' || savedProvider === 'groq' || savedProvider === 'local') setProvider(savedProvider);
+      const savedLocal = await get('@local_model');
+      if (localModelName(savedLocal || '')) setLocalModel(savedLocal as LocalModelId);
       setApiKey((await get('@api_key')) || DEFAULTS.apiKey);
       setWhisperModel((await get('@whisper_model')) || DEFAULTS.whisperModel);
       setLlamaModel((await get('@llama_model')) || DEFAULTS.llamaModel);
@@ -139,9 +147,23 @@ const AppInner = () => {
     }
   };
 
-  const refreshLocalStatus = async () => {
-    if (!LocalAsr) return;
-    try { setLocalStatus(await LocalAsr.getModelStatus()); } catch (e) { /* ignora */ }
+  const refreshLocalStatus = async (): Promise<LocalStatus[]> => {
+    if (!LocalAsr) return [];
+    try {
+      const list: LocalStatus[] = await LocalAsr.getModels();
+      setLocalStatus(list);
+      setDownloadingId(list.find(m => m.downloading)?.id ?? null);
+      return list;
+    } catch (e) {
+      return [];
+    }
+  };
+
+  // La scelta del modello vale subito, senza passare da "Salva": cosi non puo
+  // restare selezionato un modello appena eliminato.
+  const chooseLocalModel = async (id: LocalModelId) => {
+    setLocalModel(id);
+    await AsyncStorage.setItem('@local_model', id);
   };
 
   // Legge le impostazioni salvate (non lo stato, che potrebbe non essere
@@ -159,8 +181,11 @@ const AppInner = () => {
     try {
       engine = ((await get('@provider')) as Engine) || provider;
       let text: string;
+      let model: string | undefined;
       if (engine === 'local') {
-        text = await transcribeLocally(uri, setStatus);
+        const saved = ((await get('@local_model')) as LocalModelId) || DEFAULT_LOCAL_MODEL;
+        model = saved;
+        text = await transcribeLocally(uri, saved, setStatus);
       } else if (engine === 'gemini') {
         const savedSmart = await get('@gemini_smart');
         text = await transcribeWithGemini(uri, sharedMime, {
@@ -177,7 +202,7 @@ const AppInner = () => {
           llamaModel: (await get('@llama_model')) || llamaModel,
         }, setStatus);
       }
-      finishProcess(text, engine);
+      finishProcess(text, engine, model);
     } catch (e: any) {
       setError(errorMessage(e));
     } finally {
@@ -188,9 +213,9 @@ const AppInner = () => {
   // Aggiunge in cronologia usando l'update funzionale: `prev` è sempre
   // l'ultimo valore, quindi le trascrizioni si accumulano correttamente
   // anche senza riavviare l'app.
-  const finishProcess = (text: string, engine: Engine) => {
+  const finishProcess = (text: string, engine: Engine, model?: string) => {
     const ts = Date.now();
-    const item: Item = { id: String(ts), text: text.trim(), ts, engine };
+    const item: Item = { id: String(ts), text: text.trim(), ts, engine, model };
     setCurrent(item);
     setHistory(prev => [item, ...prev]);
   };
@@ -208,8 +233,8 @@ const AppInner = () => {
       ['@gemini_vocab', geminiVocab],
     ]);
     setViewMode('history');
-    if (provider === 'local' && !localStatus?.installed) {
-      Alert.alert('Modello non ancora scaricato', 'Hai scelto la trascrizione locale: scarica il modello dalle Impostazioni prima di trascrivere.');
+    if (provider === 'local' && !localStatus.find(m => m.id === localModel)?.installed) {
+      Alert.alert('Modello non ancora scaricato', `Hai scelto la trascrizione locale: scarica ${localModelName(localModel)} dalle Impostazioni prima di trascrivere.`);
     }
   };
 
@@ -271,35 +296,51 @@ const AppInner = () => {
     }
   };
 
-  // --- GESTIONE MODELLO LOCALE ---
-  const startDownload = () => {
+  // --- GESTIONE MODELLI LOCALI ---
+  const startDownload = (id: LocalModelId) => {
+    const model = localStatus.find(m => m.id === id);
     const doIt = async () => {
-      setDownloading(true);
+      setDownload({ id, received: model?.downloadedBytes || 0, total: model?.totalBytes || 1, label: 'Connessione…' });
+      setDownloadingId(id);
       try {
-        await LocalAsr.downloadModel();
+        await LocalAsr.downloadModel(id);
       } catch (e: any) {
         if (e?.code !== 'E_CANCELLED') Alert.alert('Download non riuscito', errorMessage(e));
-      } finally {
-        setDownloading(false);
-        refreshLocalStatus();
       }
+      const list = await refreshLocalStatus();
+      // Se il modello in uso non e scaricato, passa a quello appena arrivato.
+      const saved = (await AsyncStorage.getItem('@local_model')) || DEFAULT_LOCAL_MODEL;
+      const ready = (x: string) => !!list.find(m => m.id === x)?.installed;
+      if (ready(id) && !ready(saved)) chooseLocalModel(id);
     };
-    const size = formatBytes(localStatus?.totalBytes || 0);
+    const missing = (model?.totalBytes || 0) - (model?.downloadedBytes || 0);
     Alert.alert(
-      'Scaricare Parakeet Ultra?',
-      `Sono circa ${size}: meglio con il Wi-Fi. Se il download si interrompe, riprendera da dove si era fermato.`,
+      `Scaricare ${localModelName(id)}?`,
+      `Mancano circa ${formatBytes(missing)}: meglio con il Wi-Fi. Tieni l'app aperta fino alla fine. Se il download si interrompe, riprenderà da dove si era fermato.`,
       [{ text: 'Annulla', style: 'cancel' }, { text: 'Scarica', onPress: doIt }],
     );
   };
 
-  const deleteLocalModel = () => {
-    Alert.alert('Eliminare il modello?', 'Libererai lo spazio sul telefono. Potrai riscaricarlo quando vuoi.', [
-      { text: 'Annulla', style: 'cancel' },
-      { text: 'Elimina', style: 'destructive', onPress: async () => {
-        await LocalAsr.deleteModel();
-        refreshLocalStatus();
-      } },
-    ]);
+  const deleteLocalModel = (id: LocalModelId) => {
+    const model = localStatus.find(m => m.id === id);
+    Alert.alert(
+      `Eliminare ${localModelName(id)}?`,
+      `Libererai ${formatBytes(model?.downloadedBytes || 0)}. Le trascrizioni restano, e potrai riscaricare il modello quando vuoi.`,
+      [
+        { text: 'Annulla', style: 'cancel' },
+        { text: 'Elimina', style: 'destructive', onPress: async () => {
+          try {
+            await LocalAsr.deleteModel(id);
+          } catch (e: any) {
+            Alert.alert('Eliminazione non riuscita', errorMessage(e));
+          }
+          const list = await refreshLocalStatus();
+          // Eliminato quello in uso: passa a un altro gia scaricato, se c'e.
+          const other = list.find(m => m.installed);
+          if (id === localModel && other && !list.find(m => m.id === id)?.installed) chooseLocalModel(other.id);
+        } },
+      ],
+    );
   };
 
   // --- AGGIORNAMENTO DALLE RELEASE GITHUB ---
@@ -506,7 +547,7 @@ const AppInner = () => {
             <ScrollView contentContainerStyle={{ paddingHorizontal: 26, paddingTop: 26, paddingBottom: 40 }}>
               <Text style={[styles.readerMeta, { color: theme.muted }]}>
                 {dayLabel(itemTs(current))}{'  ·  '}{timeLabel(itemTs(current))}
-                {current.engine ? `  ·  ${ENGINE_LABELS[current.engine].name} — ${ENGINE_LABELS[current.engine].tag}` : ''}
+                {current.engine ? `  ·  ${ENGINE_LABELS[current.engine].name} — ${engineTag(current)}` : ''}
               </Text>
               <View style={[styles.accentRule, { backgroundColor: theme.accent }]} />
               <Text style={[styles.readerText, { color: theme.ink }]} selectable>{current.text}</Text>
@@ -527,19 +568,38 @@ const AppInner = () => {
   // ===================================================================
   //  SCHERMATA: IMPOSTAZIONI (resa inline -> i TextInput tengono il focus)
   // ===================================================================
-  const renderLocalCard = () => {
+  const renderLocalModels = () => {
     if (!LocalAsr) {
       return <Text style={[styles.body, { color: theme.muted, marginTop: 14 }]}>Non disponibile su questo dispositivo.</Text>;
     }
-    const total = localStatus?.totalBytes || download.total;
-    const installed = !!localStatus?.installed;
-    const partial = !installed && (localStatus?.downloadedBytes || 0) > 0;
+    const used = localStatus.reduce((sum, m) => sum + m.downloadedBytes, 0);
     return (
-      <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+      <>
+        <Text style={[styles.body, { color: theme.muted }]}>
+          Trascrivono senza connessione e l'audio non esce dal telefono.
+          {used > 0 ? ` Spazio occupato: ${formatBytes(used)}.` : ''}
+        </Text>
+        {LOCAL_MODELS.map(renderLocalCard)}
+      </>
+    );
+  };
+
+  const renderLocalCard = (model: typeof LOCAL_MODELS[number]) => {
+    const { id } = model;
+    const state = localStatus.find(m => m.id === id);
+    const total = state?.totalBytes || 0;
+    const onDisk = state?.downloadedBytes || 0;
+    const installed = !!state?.installed;
+    const downloading = downloadingId === id;
+    const inUse = installed && localModel === id;
+    // Alla riapertura delle Impostazioni il primo evento puo tardare: si parte dai byte gia su disco.
+    const received = download.id === id ? download.received : onDisk;
+    return (
+      <View key={id} style={[styles.card, { backgroundColor: theme.surface, borderColor: inUse ? theme.teal : theme.line }]}>
         <View style={styles.rowBetween}>
-          <View style={styles.fill}>
-            <Text style={[styles.cardTitle, { color: theme.ink }]}>Parakeet Ultra</Text>
-            <Text style={[styles.cardSub, { color: theme.muted }]}>moondream · 600M parametri · int8</Text>
+          <View style={[styles.fill, { paddingRight: 10 }]}>
+            <Text style={[styles.cardTitle, { color: theme.ink }]}>{model.name}</Text>
+            <Text style={[styles.cardSub, { color: theme.muted }]}>{model.maker}</Text>
           </View>
           <Text style={[
             styles.badge,
@@ -547,39 +607,45 @@ const AppInner = () => {
               ? { color: theme.teal, borderColor: theme.teal }
               : { color: theme.muted, borderColor: theme.line },
           ]}>
-            {installed ? 'Pronto' : downloading ? 'In download' : 'Da scaricare'}
+            {inUse ? 'In uso' : installed ? 'Pronto' : downloading ? 'In download' : onDisk > 0 ? 'A metà' : 'Da scaricare'}
           </Text>
         </View>
 
-        <Text style={[styles.body, { color: theme.inkSoft, marginTop: 12 }]}>
-          Trascrive sul telefono, senza connessione e senza che l'audio esca dal dispositivo.
-          Supporta l'italiano e altre 24 lingue europee.
-        </Text>
+        <Text style={[styles.body, { color: theme.inkSoft, marginTop: 12 }]}>{model.about}</Text>
 
         {downloading ? (
           <View style={{ marginTop: 18 }}>
-            <ProgressBar theme={theme} value={download.received / (download.total || 1)} />
+            <ProgressBar theme={theme} value={received / (total || 1)} />
             <View style={[styles.rowBetween, { marginTop: 8 }]}>
-              <Text style={[styles.cardSub, { color: theme.inkSoft }]}>{download.label || 'Download…'}</Text>
+              <Text style={[styles.cardSub, { color: theme.inkSoft }]}>{(download.id === id && download.label) || 'Download…'}</Text>
               <Text style={[styles.cardSub, { color: theme.ink, fontFamily: font.bold }]}>
-                {formatBytes(download.received)} / {formatBytes(download.total)}
+                {formatBytes(received)} / {formatBytes(total)}
               </Text>
             </View>
             <Button theme={theme} kind="ghost" label="Annulla" onPress={() => LocalAsr.cancelDownload()} style={{ marginTop: 6 }} />
           </View>
-        ) : installed ? (
-          <View style={[styles.rowBetween, { marginTop: 16 }]}>
-            <Text style={[styles.cardSub, { color: theme.inkSoft }]}>{formatBytes(total)} occupati sul telefono</Text>
-            <Button theme={theme} kind="danger" label="Elimina" onPress={deleteLocalModel} style={{ minHeight: 40, paddingHorizontal: 8 }} />
-          </View>
         ) : (
-          <Button
-            theme={theme}
-            kind="accent"
-            label={partial ? `Riprendi download · ${formatBytes(total)}` : `Scarica modello · ${formatBytes(total)}`}
-            onPress={startDownload}
-            style={{ marginTop: 18 }}
-          />
+          <>
+            {installed && !inUse ? (
+              <Button theme={theme} kind="outline" label="Usa questo modello" onPress={() => chooseLocalModel(id)} style={{ marginTop: 18 }} />
+            ) : null}
+            {!installed ? (
+              <Button
+                theme={theme}
+                kind="accent"
+                disabled={!state || downloadingId !== null}
+                label={onDisk > 0 ? `Riprendi · mancano ${formatBytes(total - onDisk)}` : `Scarica · ${formatBytes(total)}`}
+                onPress={() => startDownload(id)}
+                style={{ marginTop: 18 }}
+              />
+            ) : null}
+            {onDisk > 0 ? (
+              <View style={[styles.rowBetween, { marginTop: 10 }]}>
+                <Text style={[styles.cardSub, { color: theme.inkSoft }]}>{formatBytes(onDisk)} sul telefono</Text>
+                <Button theme={theme} kind="danger" label="Elimina" onPress={() => deleteLocalModel(id)} style={{ minHeight: 40, paddingHorizontal: 8 }} />
+              </View>
+            ) : null}
+          </>
         )}
       </View>
     );
@@ -616,7 +682,7 @@ const AppInner = () => {
           {{
             groq: 'Whisper trascrive, poi un modello linguistico aggiunge punteggiatura e paragrafi.',
             gemini: 'Gemini 3.5 Transcribe trascrive e formatta in un solo passaggio.',
-            local: 'Parakeet Ultra gira sul telefono: niente rete, niente chiavi, privacy totale.',
+            local: 'Il modello gira sul telefono: niente rete, niente chiavi, privacy totale.',
           }[provider]}
         </Text>
 
@@ -669,7 +735,7 @@ const AppInner = () => {
           </>
         )}
 
-        {provider === 'local' && renderLocalCard()}
+        {provider === 'local' && renderLocalModels()}
 
         <SectionTitle theme={theme} number="03" title="Cronologia" />
         <Text style={[styles.body, { color: theme.muted }]}>

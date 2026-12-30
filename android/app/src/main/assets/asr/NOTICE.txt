@@ -26,6 +26,11 @@ distribuito con licenza CC-BY-4.0:
 https://huggingface.co/moondream/parakeet-ultra
 https://huggingface.co/Olicorne/parakeet-tdt-0.6b-v3-ultra-onnx
 
+I modelli Cohere Transcribe 2.0 Nano e 2B (scaricati su richiesta, non inclusi
+nell'APK) sono distribuiti con licenza Apache 2.0:
+https://huggingface.co/istupakov/cohere-transcribe-2.0-nano-onnx
+https://huggingface.co/sakurasui/cohere-transcribe-2.0-sherpa-onnx-int8
+
 tinypar.tpar (divisione in paragrafi) proviene da TinyASR di Telegram,
 licenza Apache 2.0 (testo in LICENSE-tinyasr.txt). TinyPar.kt e un port in
 Kotlin di src/tinypar.rs:

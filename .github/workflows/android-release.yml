@@ -18,6 +18,11 @@ on:
 permissions:
   contents: write
 
+# La release "latest" e una sola: una build vecchia non deve sovrascrivere la nuova.
+concurrency:
+  group: android-release
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest

@@ -12,8 +12,35 @@ type OnStatus = (message: string) => void;
 export const ENGINE_LABELS: Record<Engine, { name: string; tag: string }> = {
   groq: { name: 'Groq', tag: 'Whisper + LLM' },
   gemini: { name: 'Gemini', tag: 'Transcribe 3.5' },
-  local: { name: 'Locale', tag: 'Parakeet Ultra' },
+  local: { name: 'Locale', tag: 'sul telefono' },
 };
+
+// Modelli locali: gli id corrispondono a MODELS in LocalAsrModule.kt.
+export type LocalModelId = 'parakeet-ultra-int8' | 'cohere-nano-int8' | 'cohere-2b-int8';
+
+export const LOCAL_MODELS: { id: LocalModelId; name: string; maker: string; about: string }[] = [
+  {
+    id: 'parakeet-ultra-int8',
+    name: 'Parakeet Ultra',
+    maker: 'moondream · 600M parametri · int8',
+    about: 'Il più collaudato: veloce, si carica in un attimo e riconosce da solo la lingua, tra 25 europee.',
+  },
+  {
+    id: 'cohere-nano-int8',
+    name: 'Cohere Nano',
+    maker: 'Cohere Transcribe 2.0 · int8',
+    about: 'Il più leggero. Regge meglio di Parakeet il rumore e le voci di sottofondo. Solo vocali in italiano.',
+  },
+  {
+    id: 'cohere-2b-int8',
+    name: 'Cohere 2B',
+    maker: 'Cohere Transcribe 2.0 · 2 miliardi di parametri · int8',
+    about: 'Alta precisione: nei test in italiano circa metà degli errori di Parakeet, un terzo nel rumore. In cambio è più lento, impiega di più a caricarsi e usa circa 3 GB di RAM. Solo vocali in italiano.',
+  },
+];
+
+export const DEFAULT_LOCAL_MODEL: LocalModelId = 'parakeet-ultra-int8';
+export const localModelName = (id?: string) => LOCAL_MODELS.find(m => m.id === id)?.name;
 
 export const DEFAULTS = {
   whisperModel: 'whisper-large-v3',
@@ -161,13 +188,13 @@ export const transcribeWithGemini = async (
 };
 
 // ---------------------------------------------------------------------
-//  Locale: Parakeet Ultra sul dispositivo, nessuna rete
+//  Locale: sul dispositivo, nessuna rete
 // ---------------------------------------------------------------------
-export const transcribeLocally = async (uri: string, onStatus: OnStatus) => {
+export const transcribeLocally = async (uri: string, modelId: LocalModelId, onStatus: OnStatus) => {
   if (!LocalAsr) throw new Error('Trascrizione locale non disponibile su questo dispositivo.');
   const sub = localAsrEvents?.addListener('LocalAsrProgress', e => onStatus(e.message));
   try {
-    return (await LocalAsr.transcribe(normalizeUri(uri))) as string;
+    return (await LocalAsr.transcribe(normalizeUri(uri), modelId)) as string;
   } finally {
     sub?.remove();
   }

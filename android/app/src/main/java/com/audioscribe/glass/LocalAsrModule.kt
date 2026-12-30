@@ -8,6 +8,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.view.WindowManager
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
@@ -16,6 +17,7 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.module.annotations.ReactModule
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
@@ -25,10 +27,15 @@ import java.nio.IntBuffer
 import java.nio.LongBuffer
 import java.security.MessageDigest
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Trascrizione locale con Parakeet Ultra (moondream, export ONNX di Olicorne).
+ * Trascrizione locale. Tre modelli scaricabili ed eliminabili uno per uno
+ * (vedi MODELS): Parakeet Ultra, Cohere Transcribe 2.0 Nano e 2B. I due Cohere
+ * sono in CohereTranscriber; qui c'e la pipeline di Parakeet (moondream,
+ * export ONNX di Olicorne).
  *
  * Replica la pipeline di onnx-asr, validata parola per parola in Python:
  *   audio -> PCM mono -> resample a 16 kHz -> nemo128 (log-mel) -> encoder
@@ -44,7 +51,12 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
 
   override fun getName() = NAME
 
-  private val worker = Executors.newSingleThreadExecutor()
+  // Trascrizioni ed eliminazioni, una alla volta. I download hanno un thread
+  // loro: scaricare 2 GB non deve bloccare chi trascrive con un altro modello.
+  private val worker = Executors.newSingleThreadScheduledExecutor()
+  private val downloader = Executors.newSingleThreadExecutor()
+  private var idleRelease: ScheduledFuture<*>? = null
+  @Volatile private var downloadingId: String? = null
   private val downloadCancelled = AtomicBoolean(false)
   // Il motore locale aggiunge la punteggiatura ma non i paragrafi: ci pensa tinypar.
   private val paragraphs by lazy { TinyPar(readAsset("asr/tinypar.tpar")) }
@@ -57,48 +69,111 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
   private var vocab: Array<String> = emptyArray()
   private var blankId = -1
 
-  private val modelDir: File
-    get() = File(reactApplicationContext.filesDir, "models/$MODEL_ID")
+  private var cohere: CohereTranscriber? = null
+  private var loadedId: String? = null
+
+  private fun modelDir(m: LocalModel) = File(reactApplicationContext.filesDir, "models/${m.id}")
+
+  private fun isInstalled(m: LocalModel) = m.files.all { File(modelDir(m), it.name).length() == it.size }
+
+  private fun model(id: String) =
+    MODELS.firstOrNull { it.id == id } ?: throw IllegalArgumentException("Modello locale sconosciuto: $id")
 
   // ------------------------------------------------------------------
   //  Stato e gestione del modello
   // ------------------------------------------------------------------
   @ReactMethod
-  fun getModelStatus(promise: Promise) {
-    val installed = FILES.all { File(modelDir, it.name).length() == it.size }
-    val partial = FILES.sumOf { f ->
-      maxOf(File(modelDir, f.name).length(), File(modelDir, f.name + ".part").length())
+  fun getModels(promise: Promise) {
+    val list = Arguments.createArray()
+    for (m in MODELS) {
+      val dir = modelDir(m)
+      val onDisk = m.files.sumOf { f ->
+        maxOf(File(dir, f.name).length(), File(dir, f.name + ".part").length())
+      }
+      list.pushMap(
+        Arguments.createMap().apply {
+          putString("id", m.id)
+          putBoolean("installed", isInstalled(m))
+          putBoolean("downloading", downloadingId == m.id)
+          putDouble("downloadedBytes", onDisk.toDouble())
+          putDouble("totalBytes", m.totalBytes.toDouble())
+        },
+      )
     }
-    promise.resolve(
-      Arguments.createMap().apply {
-        putBoolean("installed", installed)
-        putDouble("downloadedBytes", partial.toDouble())
-        putDouble("totalBytes", TOTAL_BYTES.toDouble())
-        putString("modelName", "Parakeet Ultra · int8")
-      },
-    )
+    promise.resolve(list)
   }
 
   @ReactMethod
-  fun downloadModel(promise: Promise) {
+  fun downloadModel(id: String, promise: Promise) {
+    synchronized(this) {
+      if (downloadingId != null) {
+        promise.reject("E_BUSY", "C'e gia un download in corso: aspetta che finisca.")
+        return
+      }
+      downloadingId = id
+    }
     downloadCancelled.set(false)
-    worker.execute {
+    keepScreenOn(true)
+    downloader.execute {
       try {
-        modelDir.mkdirs()
+        val m = model(id)
+        val dir = modelDir(m)
+        dir.mkdirs()
+        val missing = m.files.sumOf { f ->
+          if (File(dir, f.name).length() == f.size) 0L
+          else (f.size - File(dir, f.name + ".part").length()).coerceAtLeast(0L)
+        }
+        if (dir.usableSpace < missing + SPACE_MARGIN) {
+          throw IllegalStateException(
+            "Spazio insufficiente: servono altri ${(missing + SPACE_MARGIN - dir.usableSpace) / 1_000_000 + 1} MB liberi.",
+          )
+        }
         var doneBefore = 0L
-        for (f in FILES) {
-          val target = File(modelDir, f.name)
-          if (target.length() != f.size) {
-            downloadFile(f, target, doneBefore)
-          }
+        for (f in m.files) {
+          val target = File(dir, f.name)
+          if (target.length() != f.size) downloadWithRetry(m, f, target, doneBefore)
           doneBefore += f.size
         }
-        emitDownload(TOTAL_BYTES, TOTAL_BYTES, "Completato")
+        emitDownload(m, m.totalBytes, "Completato")
+        downloadingId = null
         promise.resolve(true)
       } catch (e: CancelledException) {
+        downloadingId = null
         promise.reject("E_CANCELLED", "Download annullato.")
       } catch (e: Exception) {
+        downloadingId = null
         promise.reject("E_DOWNLOAD", e.message ?: "Download non riuscito.", e)
+      } finally {
+        keepScreenOn(false)
+      }
+    }
+  }
+
+  /** Con lo schermo spento Android congela l'app e il download si ferma. */
+  private fun keepScreenOn(on: Boolean) {
+    val activity = reactApplicationContext.currentActivity ?: return
+    activity.runOnUiThread {
+      val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+      if (on) activity.window.addFlags(flag) else activity.window.clearFlags(flag)
+    }
+  }
+
+  /** Una caduta di rete non deve buttare via un download da 2 GB: si riprova dal punto raggiunto. */
+  private fun downloadWithRetry(m: LocalModel, f: ModelFile, target: File, doneBefore: Long) {
+    var failures = 0
+    while (true) {
+      val before = File(target.path + ".part").length()
+      try {
+        downloadFile(m, f, target, doneBefore)
+        return
+      } catch (e: IOException) {
+        if (downloadCancelled.get()) throw CancelledException()
+        failures = if (File(target.path + ".part").length() > before) 1 else failures + 1
+        if (failures > MAX_RETRIES) {
+          throw IllegalStateException("Connessione interrotta. Riprova: ripartira da dove si e fermato.", e)
+        }
+        emitDownload(m, doneBefore + File(target.path + ".part").length(), "Riconnessione…")
+        Thread.sleep(2_000L * failures)
       }
     }
   }
@@ -109,12 +184,25 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
     promise.resolve(true)
   }
 
+  /** Elimina il modello, compreso un eventuale download lasciato a meta. */
   @ReactMethod
-  fun deleteModel(promise: Promise) {
+  fun deleteModel(id: String, promise: Promise) {
+    if (downloadingId == id) {
+      promise.reject("E_BUSY", "Annulla prima il download in corso.")
+      return
+    }
     worker.execute {
-      releaseSessions()
-      modelDir.deleteRecursively()
-      promise.resolve(true)
+      try {
+        val m = model(id)
+        if (loadedId == id) releaseSessions()
+        val dir = modelDir(m)
+        if (dir.exists() && !dir.deleteRecursively()) {
+          throw IllegalStateException("Non sono riuscito a eliminare tutti i file del modello.")
+        }
+        promise.resolve(true)
+      } catch (e: Exception) {
+        promise.reject("E_DELETE", e.message ?: "Eliminazione non riuscita.", e)
+      }
     }
   }
 
@@ -123,13 +211,13 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
   @ReactMethod fun removeListeners(count: Double) {}
 
   /** Scarica in un file .part con ripresa (Range) e verifica lo SHA-256. */
-  private fun downloadFile(f: ModelFile, target: File, doneBefore: Long) {
+  private fun downloadFile(m: LocalModel, f: ModelFile, target: File, doneBefore: Long) {
     val part = File(target.path + ".part")
     var offset = if (part.exists()) part.length() else 0L
     if (offset > f.size) { part.delete(); offset = 0L }
 
     if (offset < f.size) {
-      val conn = (URL("$BASE_URL/${f.remotePath}").openConnection() as HttpURLConnection).apply {
+      val conn = (URL("${m.baseUrl}/${f.remotePath}").openConnection() as HttpURLConnection).apply {
         instanceFollowRedirects = true
         connectTimeout = 20_000
         readTimeout = 60_000
@@ -159,7 +247,7 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
               written += n
               if (written - lastEmit > 2_000_000) {
                 lastEmit = written
-                emitDownload(doneBefore + written, TOTAL_BYTES, f.label)
+                emitDownload(m, doneBefore + written, f.label)
               }
             }
           }
@@ -172,7 +260,7 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
     if (part.length() != f.size) {
       throw IllegalStateException("Download incompleto di ${f.name}. Riprova: ripartira da dove si e fermato.")
     }
-    emitDownload(doneBefore + f.size, TOTAL_BYTES, "Verifica integrita…")
+    emitDownload(m, doneBefore + f.size, "Verifica integrita…")
     val actual = sha256(part)
     if (!actual.equals(f.sha256, ignoreCase = true)) {
       part.delete()
@@ -194,12 +282,13 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
     return md.digest().joinToString("") { "%02x".format(it) }
   }
 
-  private fun emitDownload(received: Long, total: Long, label: String) {
+  private fun emitDownload(m: LocalModel, received: Long, label: String) {
     reactApplicationContext.emitDeviceEvent(
       EVENT_DOWNLOAD,
       Arguments.createMap().apply {
+        putString("id", m.id)
         putDouble("received", received.toDouble())
-        putDouble("total", total.toDouble())
+        putDouble("total", m.totalBytes.toDouble())
         putString("label", label)
       },
     )
@@ -216,22 +305,29 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
   //  Trascrizione
   // ------------------------------------------------------------------
   @ReactMethod
-  fun transcribe(uriString: String, promise: Promise) {
+  fun transcribe(uriString: String, modelId: String, promise: Promise) {
     worker.execute {
+      idleRelease?.cancel(false)
       try {
-        if (!FILES.all { File(modelDir, it.name).length() == it.size }) {
+        val m = model(modelId)
+        if (!isInstalled(m)) {
           promise.reject("E_NO_MODEL", "Il modello locale non e scaricato. Scaricalo dalle Impostazioni.")
           return@execute
         }
-        emitProgress("Caricamento del modello…")
-        loadSessions()
+        if (loadedId != m.id) {
+          emitProgress(
+            if (m.kind == Kind.COHERE_2B) "Caricamento del modello…\nLa prima volta può volerci mezzo minuto"
+            else "Caricamento del modello…",
+          )
+          loadSessions(m)
+        }
 
         emitProgress("Decodifica audio…")
         val (pcm, rate) = decodeAudio(Uri.parse(uriString))
         if (pcm.isEmpty()) throw IllegalStateException("Il file audio e vuoto o non leggibile.")
         val wave = resampleTo16k(pcm, rate)
 
-        val chunks = splitOnSilence(wave)
+        val chunks = splitOnSilence(wave, m.chunkSeconds, m.searchSeconds)
         val parts = ArrayList<String>()
         chunks.forEachIndexed { i, (start, end) ->
           emitProgress(
@@ -249,23 +345,55 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
         promise.reject("E_OOM", "Memoria insufficiente per la trascrizione locale.")
       } catch (e: Exception) {
         promise.reject("E_LOCAL_ASR", e.message ?: "Errore nella trascrizione locale.", e)
+      } finally {
+        // Il modello resta pronto per il vocale successivo, ma non per sempre:
+        // il 2B tiene occupati quasi 3 GB di RAM.
+        idleRelease = worker.schedule({ releaseSessions() }, IDLE_MINUTES, TimeUnit.MINUTES)
       }
     }
   }
 
-  @Synchronized
-  private fun loadSessions() {
-    if (encoder != null) return
-    val opts = OrtSession.SessionOptions().apply {
-      setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-      // Exynos 2200: 1 core X2 + 3 A710 + 4 A510. Usiamo i 4 core veloci.
-      setIntraOpNumThreads(4)
+  /** In memoria sta un solo modello alla volta. */
+  private fun loadSessions(m: LocalModel) {
+    releaseSessions()
+    try {
+      OrtSession.SessionOptions().use { opts ->
+        opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+        // Exynos 2200: 1 core X2 + 3 A710 + 4 A510. Usiamo i 4 core veloci.
+        opts.setIntraOpNumThreads(4)
+        if (m.kind == Kind.COHERE_2B) {
+          // Niente riserva di memoria tra un blocco e l'altro: circa 200 MB in meno, stessa velocita.
+          opts.setCPUArenaAllocator(false)
+          opts.setMemoryPatternOptimization(false)
+        }
+        preprocessor = env.createSession(readAsset("asr/nemo128.onnx"), opts)
+        val dir = modelDir(m)
+        when (m.kind) {
+          Kind.PARAKEET -> loadParakeet(dir, opts)
+          Kind.COHERE_NANO -> cohere = CohereTranscriber(
+            env, CohereTranscriber.Layout.NANO,
+            File(dir, "encoder-model.int8.onnx").path, File(dir, "decoder-model.int8.onnx").path,
+            File(dir, "vocab.txt"), opts,
+          )
+          Kind.COHERE_2B -> cohere = CohereTranscriber(
+            env, CohereTranscriber.Layout.SHERPA_2B,
+            File(dir, "encoder.onnx").path, File(dir, "decoder.onnx").path,
+            File(dir, "tokens.txt"), opts,
+          )
+        }
+      }
+      loadedId = m.id
+    } catch (e: Throwable) {
+      releaseSessions()
+      throw e
     }
-    preprocessor = env.createSession(readAsset("asr/nemo128.onnx"), opts)
-    encoder = env.createSession(File(modelDir, "encoder-model.int8.onnx").path, opts)
-    decoder = env.createSession(File(modelDir, "decoder_joint-model.int8.onnx").path, opts)
+  }
 
-    val lines = File(modelDir, "vocab.txt").readLines(Charsets.UTF_8).filter { it.isNotEmpty() }
+  private fun loadParakeet(dir: File, opts: OrtSession.SessionOptions) {
+    encoder = env.createSession(File(dir, "encoder-model.int8.onnx").path, opts)
+    decoder = env.createSession(File(dir, "decoder_joint-model.int8.onnx").path, opts)
+
+    val lines = File(dir, "vocab.txt").readLines(Charsets.UTF_8).filter { it.isNotEmpty() }
     val table = arrayOfNulls<String>(lines.size)
     for (line in lines) {
       val sep = line.lastIndexOf(' ')
@@ -276,8 +404,10 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
     blankId = vocab.indexOf("<blk>")
   }
 
-  @Synchronized
   private fun releaseSessions() {
+    loadedId = null
+    cohere?.close()
+    cohere = null
     listOfNotNull(preprocessor, encoder, decoder).forEach { it.close() }
     resamplers.values.forEach { it.close() }
     resamplers = HashMap()
@@ -402,11 +532,11 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
     }
   }
 
-  /** Blocchi da ~55 s (max ~65 s, ~2 GB di picco), tagliati nel tratto di 100 ms piu silenzioso entro +-10 s. */
-  private fun splitOnSilence(w: FloatArray): List<Pair<Int, Int>> {
+  /** Blocchi da circa [seconds], tagliati nel tratto di 100 ms piu silenzioso entro +-[around] secondi. */
+  private fun splitOnSilence(w: FloatArray, seconds: Int, around: Int): List<Pair<Int, Int>> {
     val sr = 16_000
-    val target = 55 * sr
-    val search = 10 * sr
+    val target = seconds * sr
+    val search = around * sr
     val win = sr / 10
     val cuts = ArrayList<Pair<Int, Int>>()
     var start = 0
@@ -431,9 +561,6 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
 
   private fun recognize(wave: FloatArray): String {
     val pre = preprocessor!!
-    val enc = encoder!!
-    val dec = decoder!!
-
     val (features, featShape, featLen) =
       OnnxTensor.createTensor(env, FloatBuffer.wrap(wave), longArrayOf(1, wave.size.toLong())).use { w ->
         OnnxTensor.createTensor(env, LongBuffer.wrap(longArrayOf(wave.size.toLong())), longArrayOf(1)).use { l ->
@@ -443,6 +570,13 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
           }
         }
       }
+
+    cohere?.let {
+      return it.transcribe(features, featShape[2].toInt(), featLen.toInt(), "it")
+    }
+
+    val enc = encoder!!
+    val dec = decoder!!
 
     // encoder: outputs [1, 1024, T] (canali prima del tempo)
     val (encOut, dim, frames, validFrames) =
@@ -537,35 +671,97 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
     val name: String, val remotePath: String, val size: Long, val sha256: String, val label: String,
   )
 
+  private enum class Kind { PARAKEET, COHERE_NANO, COHERE_2B }
+
+  private class LocalModel(
+    val id: String, val kind: Kind,
+    /** Durata dei blocchi e margine entro cui cercare il silenzio. */
+    val chunkSeconds: Int, val searchSeconds: Int,
+    val baseUrl: String, val files: List<ModelFile>,
+  ) {
+    val totalBytes = files.sumOf { it.size }
+  }
+
   private class CancelledException : Exception()
 
   companion object {
     const val NAME = "LocalAsr"
     const val EVENT_DOWNLOAD = "LocalAsrDownload"
     const val EVENT_PROGRESS = "LocalAsrProgress"
-    private const val MODEL_ID = "parakeet-ultra-int8"
     private const val MAX_TOKENS_PER_STEP = 10
+    private const val MAX_RETRIES = 5
+    private const val SPACE_MARGIN = 300_000_000L
+    private const val IDLE_MINUTES = 5L
 
-    // Revisione fissata: e quella validata. Se l'autore ripubblica i file,
-    // l'app continua a scaricare esattamente questa versione.
-    private const val BASE_URL =
-      "https://huggingface.co/Olicorne/parakeet-tdt-0.6b-v3-ultra-onnx/resolve/b27f93c2238aa35e138996c005a62f1e8430f801"
-
-    private val FILES = listOf(
-      ModelFile(
-        "vocab.txt", "vocab.txt", 93_939,
-        "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d", "Vocabolario",
+    // Le revisioni sono fissate: sono quelle validate. Se l'autore ripubblica i
+    // file, l'app continua a scaricare esattamente queste.
+    //
+    // Gli id sono anche i nomi delle cartelle e le chiavi usate in src/engines.ts.
+    private val MODELS = listOf(
+      LocalModel(
+        "parakeet-ultra-int8", Kind.PARAKEET, 55, 10,
+        "https://huggingface.co/Olicorne/parakeet-tdt-0.6b-v3-ultra-onnx/resolve/b27f93c2238aa35e138996c005a62f1e8430f801",
+        listOf(
+          ModelFile(
+            "vocab.txt", "vocab.txt", 93_939,
+            "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d", "Vocabolario",
+          ),
+          ModelFile(
+            "decoder_joint-model.int8.onnx", "int8/decoder_joint-model.int8.onnx", 18_203_490,
+            "667ffde2242a560923cba6bc7f69ef03d736f8a36ca9588f2e6f9fa818cf2fc1", "Decoder",
+          ),
+          ModelFile(
+            "encoder-model.int8.onnx", "int8/encoder-model.int8.onnx", 649_431_593,
+            "714047d70be4b612dce02e0ab2f9e0d6552f78adc421f408d154070796bc2dcf", "Encoder",
+          ),
+        ),
       ),
-      ModelFile(
-        "decoder_joint-model.int8.onnx", "int8/decoder_joint-model.int8.onnx", 18_203_490,
-        "667ffde2242a560923cba6bc7f69ef03d736f8a36ca9588f2e6f9fa818cf2fc1", "Decoder",
+      // Cohere salta delle frasi oltre i 35 s: 27 + 6 resta sotto il limite.
+      LocalModel(
+        "cohere-nano-int8", Kind.COHERE_NANO, 27, 6,
+        "https://huggingface.co/istupakov/cohere-transcribe-2.0-nano-onnx/resolve/e4c185e2995e312479ae8ae5a272dbb8443b4276",
+        listOf(
+          ModelFile(
+            "vocab.txt", "vocab.txt", 207_432,
+            "21ab6cd6f8e45f78021764f2e904e66434ff3a82508463a7f0a218eada320899", "Vocabolario",
+          ),
+          ModelFile(
+            "decoder-model.int8.onnx", "decoder-model.int8.onnx", 93_081_543,
+            "294c0e8cbedd6e4a1dca5b35fb9a01e76ece91e398ca434f2ac2cbeef1a88598", "Decoder",
+          ),
+          ModelFile(
+            "encoder-model.int8.onnx", "encoder-model.int8.onnx", 395_566_171,
+            "6dbf416a67c1fd426b4b14af46351da7ab04d6068db56160cd56c5e515dd9534", "Encoder",
+          ),
+        ),
       ),
-      ModelFile(
-        "encoder-model.int8.onnx", "int8/encoder-model.int8.onnx", 649_431_593,
-        "714047d70be4b612dce02e0ab2f9e0d6552f78adc421f408d154070796bc2dcf", "Encoder",
+      LocalModel(
+        "cohere-2b-int8", Kind.COHERE_2B, 27, 6,
+        "https://huggingface.co/sakurasui/cohere-transcribe-2.0-sherpa-onnx-int8/resolve/547f4f99834883cb3ce964a83d538ea476f5ccfb",
+        listOf(
+          ModelFile(
+            "tokens.txt", "tokens.txt", 207_432,
+            "21ab6cd6f8e45f78021764f2e904e66434ff3a82508463a7f0a218eada320899", "Vocabolario",
+          ),
+          ModelFile(
+            "decoder.onnx", "decoder.onnx", 646_914,
+            "f7eebbf5803b4bf586777206ab0ffa5825c2f459f7ca012e9b0ed05e305ca7ea", "Decoder",
+          ),
+          ModelFile(
+            "encoder.onnx", "encoder.onnx", 9_810_832,
+            "667d38fb12725f9bc5f1e3899659752b127ce74843d575306b2ec861554917c7", "Encoder",
+          ),
+          ModelFile(
+            "decoder.onnx.data", "decoder.onnx.data", 139_661_312,
+            "b58ed114afcb2df6dd40374e6c4ef2bfb89572db10d5ae858a782e947466a5b8", "Decoder",
+          ),
+          ModelFile(
+            "encoder.onnx.data", "encoder.onnx.data", 1_997_842_432,
+            "62fbea08306f13c47fb50c0537d3fecf21e1cd69391b54a07b582a7a182adfb5", "Encoder",
+          ),
+        ),
       ),
     )
-    private val TOTAL_BYTES = FILES.sumOf { it.size }
 
     private val RESAMPLERS = mapOf(
       8_000 to "resample_8_16.onnx",
