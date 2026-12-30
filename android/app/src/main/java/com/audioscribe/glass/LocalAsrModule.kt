@@ -46,6 +46,8 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
 
   private val worker = Executors.newSingleThreadExecutor()
   private val downloadCancelled = AtomicBoolean(false)
+  // Il motore locale aggiunge la punteggiatura ma non i paragrafi: ci pensa tinypar.
+  private val paragraphs by lazy { TinyPar(readAsset("asr/tinypar.tpar")) }
   private val env: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
 
   private var resamplers = HashMap<Int, OrtSession>()
@@ -239,7 +241,9 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
           val text = recognize(wave.copyOfRange(start, end)).trim()
           if (text.isNotEmpty()) parts.add(text)
         }
-        promise.resolve(parts.joinToString(" "))
+        val text = parts.joinToString(" ")
+        // I paragrafi sono un di piu: se falliscono, il testo resta comunque valido.
+        promise.resolve(runCatching { paragraphs.format(text, "it") }.getOrDefault(text))
       } catch (e: OutOfMemoryError) {
         releaseSessions()
         promise.reject("E_OOM", "Memoria insufficiente per la trascrizione locale.")

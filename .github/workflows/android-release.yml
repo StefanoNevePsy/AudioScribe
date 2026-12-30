@@ -79,7 +79,10 @@ jobs:
         # nessun Metro necessario). Firmato con la debug keystore (vedi
         # buildType release in app/build.gradle): chiave stabile e aggiornabile.
         working-directory: android
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
+        run: >
+          ./gradlew assembleRelease --no-daemon --stacktrace
+          -PappVersionCode=${{ github.run_number }}
+          -PappVersionName=1.${{ github.run_number }}
 
       - name: Prepare artifact
         run: |
@@ -87,6 +90,18 @@ jobs:
           # Nome file fisso -> link di download stabile per il telefono.
           cp android/app/build/outputs/apk/release/app-release.apk \
              dist/AudioScribeGlass.apk
+
+      - name: Describe version
+        # Letto dall'app per sapere se c'e un aggiornamento (AppUpdateModule).
+        run: |
+          jq -n \
+            --argjson code "${{ github.run_number }}" \
+            --arg name "1.${{ github.run_number }}" \
+            --argjson size "$(stat -c%s dist/AudioScribeGlass.apk)" \
+            --arg sha "$(sha256sum dist/AudioScribeGlass.apk | cut -d' ' -f1)" \
+            --arg notes "$(git log -1 --pretty=%s)" \
+            '{versionCode: $code, versionName: $name, size: $size, sha256: $sha, notes: $notes}' \
+            | tee dist/version.json
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -103,7 +118,9 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: ${{ steps.meta.outputs.title }}
           make_latest: true
-          files: dist/AudioScribeGlass.apk
+          files: |
+            dist/AudioScribeGlass.apk
+            dist/version.json
           body: |
             APK Android di **AudioScribe Glass** (release autonoma con bundle JS incluso, firmata con debug keystore, arm64-v8a).
 

@@ -10,7 +10,8 @@ import Clipboard from '@react-native-clipboard/clipboard';
 
 import { getTheme, font, dayLabel, timeLabel, todayEyebrow, formatBytes } from './src/theme';
 import {
-  Engine, ENGINE_LABELS, DEFAULTS, Native, LocalAsr, localAsrEvents, errorMessage,
+  Engine, ENGINE_LABELS, DEFAULTS, Native, LocalAsr, localAsrEvents,
+  AppUpdate, appUpdateEvents, errorMessage,
   transcribeWithGroq, transcribeWithGemini, transcribeLocally,
 } from './src/engines';
 import {
@@ -22,6 +23,7 @@ const ACTION_TRANSCRIBE_LATEST = 'com.audioscribe.glass.TRANSCRIBE_LATEST';
 
 type Item = { id: string; text: string; ts: number; engine?: Engine; date?: string };
 type View_ = 'history' | 'reader' | 'settings';
+type UpdateInfo = { available: boolean; current: string; version: string; size: number; sha256: string; notes: string };
 type LocalStatus = { installed: boolean; downloadedBytes: number; totalBytes: number };
 
 // Le voci salvate dalle versioni precedenti non hanno `ts`: l'id e un Date.now().
@@ -56,6 +58,13 @@ const AppInner = () => {
   const [downloading, setDownloading] = useState(false);
   const [download, setDownload] = useState({ received: 0, total: 1, label: '' });
 
+  // --- AGGIORNAMENTI DELL'APP ---
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [updateStatus, setUpdateStatus] = useState('');
+  const [updating, setUpdating] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState(0);
+  const lastUpdateCheck = useRef(0);
+
   // Evita di sovrascrivere lo storage prima del caricamento iniziale
   const historyLoaded = useRef(false);
 
@@ -69,7 +78,9 @@ const AppInner = () => {
     ShareMenu.getInitialShare(handleShare);
     const listener = ShareMenu.addNewShareListener(handleShare);
     const dl = localAsrEvents?.addListener('LocalAsrDownload', e => setDownload(e));
-    return () => { listener.remove(); dl?.remove(); };
+    const up = appUpdateEvents?.addListener('AppUpdateProgress', e => setUpdateProgress(e.received / (e.total || 1)));
+    checkUpdate(false);
+    return () => { listener.remove(); dl?.remove(); up?.remove(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -97,7 +108,9 @@ const AppInner = () => {
     };
     checkLaunchAction();
     const sub = AppState.addEventListener('change', state => {
-      if (state === 'active') checkLaunchAction();
+      if (state !== 'active') return;
+      checkLaunchAction();
+      checkUpdate(false);
     });
     return () => sub.remove();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -289,6 +302,37 @@ const AppInner = () => {
     ]);
   };
 
+  // --- AGGIORNAMENTO DALLE RELEASE GITHUB ---
+  // Il controllo automatico e silenzioso e al massimo uno ogni 6 ore; quello
+  // manuale, dalle Impostazioni, dice sempre com'e andata.
+  const checkUpdate = async (manual: boolean) => {
+    if (!AppUpdate) return;
+    if (!manual && Date.now() - lastUpdateCheck.current < 6 * 3_600_000) return;
+    if (manual) setUpdateStatus('Controllo in corso…');
+    try {
+      const info: UpdateInfo = await AppUpdate.check();
+      lastUpdateCheck.current = Date.now();
+      setUpdate(info);
+      setUpdateStatus(info.available ? '' : 'Hai già la versione più recente.');
+    } catch (e: any) {
+      if (manual) setUpdateStatus(errorMessage(e));
+    }
+  };
+
+  const installUpdate = async () => {
+    if (!update || updating) return;
+    setUpdating(true);
+    setUpdateProgress(0);
+    try {
+      await AppUpdate.install(update.sha256, update.size);
+    } catch (e: any) {
+      if (e?.code === 'E_PERMISSION') Alert.alert('Serve un permesso', e.message);
+      else if (e?.code !== 'E_CANCELLED') Alert.alert('Aggiornamento non riuscito', errorMessage(e));
+    } finally {
+      setUpdating(false);
+    }
+  };
+
   // ===================================================================
   //  DATI DERIVATI
   // ===================================================================
@@ -304,6 +348,25 @@ const AppInner = () => {
   }, [history]);
 
   const engineMeta = (e?: Engine) => (e ? ENGINE_LABELS[e].name : '');
+
+  const renderUpdateCard = () => (update?.available ? (
+    <View style={[styles.card, { backgroundColor: theme.accentSoft, borderColor: theme.accent }]}>
+      <Text style={[styles.cardTitle, { color: theme.ink }]}>Nuova versione {update.version}</Text>
+      {update.notes ? (
+        <Text style={[styles.cardSub, { color: theme.inkSoft, marginTop: 4 }]}>{update.notes}</Text>
+      ) : null}
+      {updating ? (
+        <View style={{ marginTop: 16 }}>
+          <ProgressBar theme={theme} value={updateProgress} />
+          <Text style={[styles.cardSub, { color: theme.inkSoft, marginTop: 8 }]}>
+            {updateProgress < 0.98 ? 'Download…' : 'Installazione: l\'app si chiuderà, poi riaprila.'}
+          </Text>
+        </View>
+      ) : (
+        <Button theme={theme} kind="accent" label={`Aggiorna · ${formatBytes(update.size)}`} onPress={installUpdate} style={{ marginTop: 14 }} />
+      )}
+    </View>
+  ) : null);
 
   // ===================================================================
   //  SCHERMATA: CRONOLOGIA
@@ -336,6 +399,7 @@ const AppInner = () => {
                 <Text style={{ color: theme.muted }}>{'  ·  '}{ENGINE_LABELS[provider].name}</Text>
               </Text>
             </View>
+            {renderUpdateCard()}
           </View>
         }
         renderSectionHeader={({ section }) => (
@@ -614,6 +678,18 @@ const AppInner = () => {
         {history.length > 0 && (
           <Button theme={theme} kind="danger" label="Elimina tutte le trascrizioni" onPress={clearAllHistory} style={{ alignSelf: 'flex-start', paddingHorizontal: 0, marginTop: 4 }} />
         )}
+
+        {AppUpdate ? (
+          <>
+            <SectionTitle theme={theme} number="04" title="Aggiornamenti" />
+            <Text style={[styles.body, { color: theme.muted }]}>
+              {update ? `Versione installata: ${update.current}. ` : ''}{updateStatus}
+            </Text>
+            {renderUpdateCard() || (
+              <Button theme={theme} kind="outline" label="Cerca aggiornamenti" onPress={() => checkUpdate(true)} style={{ alignSelf: 'flex-start', marginTop: 12 }} />
+            )}
+          </>
+        ) : null}
 
         <Button theme={theme} kind="ink" label="Salva" onPress={saveSettings} style={{ marginTop: 36 }} />
         <Button theme={theme} kind="ghost" label="Ripristina modelli predefiniti" onPress={resetSettings} style={{ marginTop: 6 }} />

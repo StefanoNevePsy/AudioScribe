@@ -16,6 +16,7 @@ class AudioScribePackage : BaseReactPackage() {
     when (name) {
       AudioScribeModule.NAME -> AudioScribeModule(reactContext)
       LocalAsrModule.NAME -> LocalAsrModule(reactContext)
+      AppUpdateModule.NAME -> AppUpdateModule(reactContext)
       else -> null
     }
 
@@ -24,6 +25,7 @@ class AudioScribePackage : BaseReactPackage() {
       mapOf(
         AudioScribeModule.NAME to info(AudioScribeModule.NAME, AudioScribeModule::class.java.name),
         LocalAsrModule.NAME to info(LocalAsrModule.NAME, LocalAsrModule::class.java.name),
+        AppUpdateModule.NAME to info(AppUpdateModule.NAME, AppUpdateModule::class.java.name),
       )
     }
 

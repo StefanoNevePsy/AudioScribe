@@ -27,6 +27,8 @@ export const DEFAULTS = {
 export const Native = NativeModules.AudioScribeNative;
 export const LocalAsr = NativeModules.LocalAsr;
 export const localAsrEvents = LocalAsr ? new NativeEventEmitter(LocalAsr) : null;
+export const AppUpdate = NativeModules.AppUpdate;
+export const appUpdateEvents = AppUpdate ? new NativeEventEmitter(AppUpdate) : null;
 
 export const normalizeUri = (uri: string) =>
   uri.startsWith('file://') || uri.startsWith('content://') ? uri : 'file://' + uri;

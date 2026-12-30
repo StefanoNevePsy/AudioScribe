@@ -27,8 +27,10 @@ android {
         applicationId "com.audioscribe.glass"
         minSdkVersion 26
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        // La CI passa il numero di build: e quello che permette all'app di
+        // riconoscere una versione piu recente nelle Release.
+        versionCode((project.findProperty("appVersionCode") ?: "1").toInteger())
+        versionName((project.findProperty("appVersionName") ?: "1.0-dev").toString())
     }
     signingConfigs {
         debug {

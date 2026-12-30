@@ -25,3 +25,8 @@ Il modello Parakeet Ultra (scaricato su richiesta, non incluso nell'APK) e
 distribuito con licenza CC-BY-4.0:
 https://huggingface.co/moondream/parakeet-ultra
 https://huggingface.co/Olicorne/parakeet-tdt-0.6b-v3-ultra-onnx
+
+tinypar.tpar (divisione in paragrafi) proviene da TinyASR di Telegram,
+licenza Apache 2.0 (testo in LICENSE-tinyasr.txt). TinyPar.kt e un port in
+Kotlin di src/tinypar.rs:
+https://github.com/dkaraush/tinyasr
