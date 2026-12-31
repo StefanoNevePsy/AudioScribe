@@ -17,6 +17,7 @@ const LocalAsr = {
   addListener: jest.fn(),
   removeListeners: jest.fn(),
   cancelDownload: jest.fn(),
+  warmUp: jest.fn(async () => true),
   getModels: jest.fn(async () => Object.keys(SIZES).map(id => ({
     id, installed: disk[id] === SIZES[id], downloading: false, downloadedBytes: disk[id] || 0, totalBytes: SIZES[id],
   }))),
@@ -48,6 +49,7 @@ test('scarica, sceglie ed elimina i modelli locali', async () => {
   disk['parakeet-ultra-int8'] = SIZES['parakeet-ultra-int8']; // gia installato con la versione precedente
   await act(async () => { tree = ReactTestRenderer.create(<App />); });
   await flush();
+  expect(LocalAsr.warmUp).not.toHaveBeenCalledWith('cohere-2b-int8');
   await press('Impostazioni');
 
   expect(texts()).toEqual(expect.arrayContaining(['Parakeet Ultra', 'Cohere Nano', 'Cohere 2B', 'In uso']));
@@ -58,6 +60,8 @@ test('scarica, sceglie ed elimina i modelli locali', async () => {
   expect(await AsyncStorage.getItem('@local_model')).toBeNull(); // Parakeet resta quello in uso
   await press('Usa questo modello');
   expect(await AsyncStorage.getItem('@local_model')).toBe('cohere-2b-int8');
+  expect(LocalAsr.warmUp).toHaveBeenLastCalledWith('cohere-2b-int8');
+  expect(texts()).toContain('Ripulisci il parlato');
 
   // Eliminare quello in uso libera lo spazio e torna all'altro gia scaricato.
   await press('Elimina', 1);

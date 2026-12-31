@@ -21,8 +21,10 @@ import java.nio.LongBuffer
  * Le due versioni condividono prompt e vocabolario, ma sono esportate in modo
  * diverso:
  *  - Nano (istupakov, formato onnx-asr): una sola cache che cresce;
- *  - 2B (sakurasui, formato sherpa-onnx): cache fissa da 384 posizioni e un
- *    prompt "vecchio" da 9 token, che il grafo converte da solo in quello da 6.
+ *  - 2B (sakurasui, formato sherpa-onnx): del decoder originale usiamo solo i
+ *    pesi. Il suo grafo teneva una cache fissa e la ricopiava per intero, con
+ *    tutto l'audio, a ogni token: assets/asr/cohere-2b-decoder.onnx e lo stesso
+ *    calcolo senza quelle copie (stesso testo, meta del tempo per token).
  *
  * Nessuna dipendenza da Android: si puo provare anche su una normale JVM.
  */
@@ -32,10 +34,11 @@ class CohereTranscriber(
   encoderPath: String,
   decoderPath: String,
   vocabFile: File,
-  options: OrtSession.SessionOptions,
+  encoderOptions: OrtSession.SessionOptions,
+  decoderOptions: OrtSession.SessionOptions,
 ) : AutoCloseable {
 
-  enum class Layout { NANO, SHERPA_2B }
+  enum class Layout { NANO, FULL_2B }
 
   private val pieces: Array<ByteArray?>
   private val ids = HashMap<String, Int>()
@@ -56,9 +59,9 @@ class CohereTranscriber(
         else -> piece.replace('▁', ' ').toByteArray(Charsets.UTF_8)
       }
     }
-    encoder = env.createSession(encoderPath, options)
+    encoder = env.createSession(encoderPath, encoderOptions)
     decoder = try {
-      env.createSession(decoderPath, options)
+      env.createSession(decoderPath, decoderOptions)
     } catch (e: Throwable) {
       encoder.close()
       throw e
@@ -73,8 +76,9 @@ class CohereTranscriber(
   /**
    * [features]: log-mel normalizzato di nemo128, [128 x frames] per righe.
    * [valid]: frame effettivi (l'ultimo puo essere riempimento).
+   * [clean]: il modello toglie da solo esitazioni e false partenze.
    */
-  fun transcribe(features: FloatArray, frames: Int, valid: Int, language: String): String {
+  fun transcribe(features: FloatArray, frames: Int, valid: Int, language: String, clean: Boolean): String {
     val mels = features.size / frames
     val seconds = valid / 100
     // Tetto di sicurezza: il parlato veloce sta sotto i 10 token al secondo.
@@ -82,20 +86,17 @@ class CohereTranscriber(
     val limit = 24 + seconds * 12
     val out = ByteArrayOutputStream()
     val tokens = when (layout) {
-      Layout.NANO -> runNano(features, mels, frames, valid, language, limit)
-      Layout.SHERPA_2B -> runSherpa(features, mels, frames, valid, language, limit)
+      Layout.NANO -> runNano(features, mels, frames, valid, language, clean, limit)
+      Layout.FULL_2B -> run2B(features, mels, frames, valid, language, clean, limit)
     }
     for (t in tokens) pieces[t]?.let { out.write(it) }
     return out.toString("UTF-8").trim()
   }
 
   private fun runNano(
-    features: FloatArray, mels: Int, frames: Int, valid: Int, language: String, limit: Int,
+    features: FloatArray, mels: Int, frames: Int, valid: Int, language: String, clean: Boolean, limit: Int,
   ): List<Int> {
-    val prompt = longArrayOf(
-      id("▁"), id("<|startofcontext|>"), id("<|startoftranscript|>"),
-      id("<|pnc|>"), id("<|verbatim|>"), id("<|$language|>"),
-    )
+    val prompt = prompt(language, clean)
     val encoded = floats(features, 1, mels.toLong(), frames.toLong()).use { audio ->
       longs(longArrayOf(valid.toLong()), 1).use { len ->
         encoder.run(mapOf("audio_signal" to audio, "length" to len), setOf("encoder_embeddings", "encoder_mask"))
@@ -106,7 +107,7 @@ class CohereTranscriber(
         "encoder_embeddings" to enc.tensor("encoder_embeddings"),
         "encoder_mask" to enc.tensor("encoder_mask"),
       )
-      greedy(prompt, minOf(limit, NANO_POSITIONS - prompt.size)) { input, previous, _ ->
+      greedy(prompt, minOf(limit, MAX_POSITIONS - prompt.size)) { input, previous ->
         val empty = if (previous == null) floats(FloatArray(0), 8, 1, 0, 512) else null
         try {
           longs(input, 1, input.size.toLong()).use { t ->
@@ -121,42 +122,62 @@ class CohereTranscriber(
     }
   }
 
-  private fun runSherpa(
-    features: FloatArray, mels: Int, frames: Int, valid: Int, language: String, limit: Int,
+  private fun run2B(
+    features: FloatArray, mels: Int, frames: Int, valid: Int, language: String, clean: Boolean, limit: Int,
   ): List<Int> {
     // Questo encoder non riceve la durata: il riempimento finale va tolto prima.
     val trimmed = FloatArray(mels * valid)
     for (m in 0 until mels) System.arraycopy(features, m * frames, trimmed, m * valid, valid)
 
-    // Del prompt da 9 il grafo legge solo la posizione 3 (lingua) e la 6 (8 = "clean", altro = "verbatim").
-    val prompt = LongArray(9)
-    prompt[3] = id("<|$language|>")
-    prompt[6] = id("<|noitn|>")
-
-    val encoded = floats(trimmed, 1, mels.toLong(), valid.toLong()).use { encoder.run(mapOf("mel" to it)) }
-    return encoded.use { enc ->
-      val fixed = mapOf("cross_k" to enc.tensor("cross_k"), "cross_v" to enc.tensor("cross_v"))
-      greedy(prompt, minOf(limit, SHERPA_POSITIONS - 6)) { input, previous, offset ->
-        val empty = if (previous == null) floats(FloatArray(8 * 8 * SHERPA_POSITIONS * 128), 8, 1, 8, SHERPA_POSITIONS.toLong(), 128) else null
+    val cross = HashMap<String, OnnxTensor>()
+    try {
+      floats(trimmed, 1, mels.toLong(), valid.toLong()).use { mel ->
+        encoder.run(mapOf("mel" to mel)).use { enc ->
+          splitHeads(enc.tensor("cross_k"), "cross_k", cross)
+          splitHeads(enc.tensor("cross_v"), "cross_v", cross)
+        }
+      }
+      val prompt = prompt(language, clean)
+      return greedy(prompt, minOf(limit, MAX_POSITIONS - prompt.size)) { input, previous ->
+        val empty = if (previous == null) floats(FloatArray(0), 8, 1, 4, 0, 128) else null
         try {
           longs(input, 1, input.size.toLong()).use { t ->
-            longs(longArrayOf(offset.toLong())).use { o ->
-              decoder.run(
-                fixed + mapOf(
-                  "tokens" to t,
-                  "offset" to o,
-                  "self_k" to (empty ?: previous!!.tensor("out_self_k")),
-                  "self_v" to (empty ?: previous!!.tensor("out_self_v")),
-                ),
-              )
-            }
+            decoder.run(
+              cross + mapOf(
+                "ids" to t,
+                "past_k" to (empty ?: previous!!.tensor("present_k")),
+                "past_v" to (empty ?: previous!!.tensor("present_v")),
+              ),
+            )
           }
         } finally {
           empty?.close()
         }
       }
+    } finally {
+      cross.values.forEach { it.close() }
     }
   }
+
+  /** [8 strati, 1, tempo, 8 teste x 128] -> un tensore [1, 8, tempo, 128] per strato, una volta sola per blocco. */
+  private fun splitHeads(packed: OnnxTensor, name: String, into: HashMap<String, OnnxTensor>) {
+    val time = packed.info.shape[2].toInt()
+    val source = packed.floatBuffer
+    val layer = FloatArray(time * 1024)
+    val split = FloatArray(time * 1024)
+    for (l in 0 until 8) {
+      source.get(layer)
+      for (t in 0 until time) for (h in 0 until 8) {
+        System.arraycopy(layer, t * 1024 + h * 128, split, (h * time + t) * 128, 128)
+      }
+      into["${name}_$l"] = floats(split, 1, 8, time.toLong(), 128)
+    }
+  }
+
+  private fun prompt(language: String, clean: Boolean) = longArrayOf(
+    id("▁"), id("<|startofcontext|>"), id("<|startoftranscript|>"),
+    id("<|pnc|>"), id(if (clean) "<|clean|>" else "<|verbatim|>"), id("<|$language|>"),
+  )
 
   /**
    * Decodifica greedy. La cache resta nella memoria di ONNX Runtime: il
@@ -164,19 +185,17 @@ class CohereTranscriber(
    */
   private fun greedy(
     prompt: LongArray, maxTokens: Int,
-    step: (input: LongArray, previous: OrtSession.Result?, offset: Int) -> OrtSession.Result,
+    step: (input: LongArray, previous: OrtSession.Result?) -> OrtSession.Result,
   ): List<Int> {
     val end = id("<|endoftext|>").toInt()
     val tokens = ArrayList<Int>()
     var previous: OrtSession.Result? = null
     var input = prompt
-    var offset = 0
     try {
       while (tokens.size < maxTokens) {
-        val result = step(input, previous, offset)
+        val result = step(input, previous)
         previous?.close()
         previous = result
-        offset += input.size
 
         val token = argmax(result.tensor("logits").floatBuffer)
         if (token == end) break
@@ -215,8 +234,7 @@ class CohereTranscriber(
   private fun OrtSession.Result.tensor(name: String): OnnxTensor = get(name).get() as OnnxTensor
 
   private companion object {
-    const val NANO_POSITIONS = 512
-    const val SHERPA_POSITIONS = 384
+    const val MAX_POSITIONS = 512
     val BYTE_PIECE = Regex("<0x[0-9A-Fa-f]{2}>")
   }
 }

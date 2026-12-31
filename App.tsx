@@ -22,7 +22,7 @@ import {
 
 const ACTION_TRANSCRIBE_LATEST = 'com.audioscribe.glass.TRANSCRIBE_LATEST';
 
-type Item = { id: string; text: string; ts: number; engine?: Engine; model?: string; date?: string };
+type Item = { id: string; text: string; ts: number; engine?: Engine; model?: string; ms?: number; date?: string };
 type View_ = 'history' | 'reader' | 'settings';
 type UpdateInfo = { available: boolean; current: string; version: string; size: number; sha256: string; notes: string };
 type LocalStatus = { id: LocalModelId; installed: boolean; downloading: boolean; downloadedBytes: number; totalBytes: number };
@@ -60,6 +60,7 @@ const AppInner = () => {
 
   // --- MODELLI LOCALI ---
   const [localModel, setLocalModel] = useState<LocalModelId>(DEFAULT_LOCAL_MODEL);
+  const [localClean, setLocalClean] = useState(false);
   const [localStatus, setLocalStatus] = useState<LocalStatus[]>([]);
   const [downloadingId, setDownloadingId] = useState<LocalModelId | null>(null);
   const [download, setDownload] = useState({ id: '', received: 0, total: 1, label: '' });
@@ -113,9 +114,11 @@ const AppInner = () => {
       }
     };
     checkLaunchAction();
+    warmUpLocal();
     const sub = AppState.addEventListener('change', state => {
       if (state !== 'active') return;
       checkLaunchAction();
+      warmUpLocal();
       checkUpdate(false);
     });
     return () => sub.remove();
@@ -131,6 +134,7 @@ const AppInner = () => {
       if (savedProvider === 'gemini' || savedProvider === 'groq' || savedProvider === 'local') setProvider(savedProvider);
       const savedLocal = await get('@local_model');
       if (localModelName(savedLocal || '')) setLocalModel(savedLocal as LocalModelId);
+      setLocalClean((await get('@local_clean')) === '1');
       setApiKey((await get('@api_key')) || DEFAULTS.apiKey);
       setWhisperModel((await get('@whisper_model')) || DEFAULTS.whisperModel);
       setLlamaModel((await get('@llama_model')) || DEFAULTS.llamaModel);
@@ -164,6 +168,17 @@ const AppInner = () => {
   const chooseLocalModel = async (id: LocalModelId) => {
     setLocalModel(id);
     await AsyncStorage.setItem('@local_model', id);
+    warmUpLocal();
+  };
+
+  // Se il motore scelto e quello locale, il modello si carica gia all'apertura
+  // dell'app: quando parte la trascrizione e pronto, o quasi.
+  const warmUpLocal = async () => {
+    if (!LocalAsr) return;
+    try {
+      if ((await AsyncStorage.getItem('@provider')) !== 'local') return;
+      await LocalAsr.warmUp((await AsyncStorage.getItem('@local_model')) || DEFAULT_LOCAL_MODEL);
+    } catch (e) { /* e solo un anticipo */ }
   };
 
   // Legge le impostazioni salvate (non lo stato, che potrebbe non essere
@@ -181,11 +196,12 @@ const AppInner = () => {
     try {
       engine = ((await get('@provider')) as Engine) || provider;
       let text: string;
-      let model: string | undefined;
+      let extra: Partial<Item> = {};
       if (engine === 'local') {
         const saved = ((await get('@local_model')) as LocalModelId) || DEFAULT_LOCAL_MODEL;
-        model = saved;
-        text = await transcribeLocally(uri, saved, setStatus);
+        const result = await transcribeLocally(uri, saved, (await get('@local_clean')) === '1', setStatus);
+        text = result.text;
+        extra = { model: saved, ms: result.totalMs };
       } else if (engine === 'gemini') {
         const savedSmart = await get('@gemini_smart');
         text = await transcribeWithGemini(uri, sharedMime, {
@@ -202,7 +218,7 @@ const AppInner = () => {
           llamaModel: (await get('@llama_model')) || llamaModel,
         }, setStatus);
       }
-      finishProcess(text, engine, model);
+      finishProcess(text, engine, extra);
     } catch (e: any) {
       setError(errorMessage(e));
     } finally {
@@ -213,9 +229,9 @@ const AppInner = () => {
   // Aggiunge in cronologia usando l'update funzionale: `prev` è sempre
   // l'ultimo valore, quindi le trascrizioni si accumulano correttamente
   // anche senza riavviare l'app.
-  const finishProcess = (text: string, engine: Engine, model?: string) => {
+  const finishProcess = (text: string, engine: Engine, extra: Partial<Item> = {}) => {
     const ts = Date.now();
-    const item: Item = { id: String(ts), text: text.trim(), ts, engine, model };
+    const item: Item = { id: String(ts), text: text.trim(), ts, engine, ...extra };
     setCurrent(item);
     setHistory(prev => [item, ...prev]);
   };
@@ -231,7 +247,9 @@ const AppInner = () => {
       ['@gemini_smart', geminiSmart ? '1' : '0'],
       ['@gemini_lang', geminiLang],
       ['@gemini_vocab', geminiVocab],
+      ['@local_clean', localClean ? '1' : '0'],
     ]);
+    warmUpLocal();
     setViewMode('history');
     if (provider === 'local' && !localStatus.find(m => m.id === localModel)?.installed) {
       Alert.alert('Modello non ancora scaricato', `Hai scelto la trascrizione locale: scarica ${localModelName(localModel)} dalle Impostazioni prima di trascrivere.`);
@@ -548,6 +566,7 @@ const AppInner = () => {
               <Text style={[styles.readerMeta, { color: theme.muted }]}>
                 {dayLabel(itemTs(current))}{'  ·  '}{timeLabel(itemTs(current))}
                 {current.engine ? `  ·  ${ENGINE_LABELS[current.engine].name} — ${engineTag(current)}` : ''}
+                {current.ms ? `  ·  in ${Math.max(1, Math.round(current.ms / 1000))} s` : ''}
               </Text>
               <View style={[styles.accentRule, { backgroundColor: theme.accent }]} />
               <Text style={[styles.readerText, { color: theme.ink }]} selectable>{current.text}</Text>
@@ -580,6 +599,22 @@ const AppInner = () => {
           {used > 0 ? ` Spazio occupato: ${formatBytes(used)}.` : ''}
         </Text>
         {LOCAL_MODELS.map(renderLocalCard)}
+        {localModel !== 'parakeet-ultra-int8' ? (
+          <View style={[styles.switchRow, { borderColor: theme.line, backgroundColor: theme.surface }]}>
+            <View style={[styles.fill, { paddingRight: 12 }]}>
+              <Text style={[styles.cardTitleSmall, { color: theme.ink }]}>Ripulisci il parlato</Text>
+              <Text style={[styles.cardSub, { color: theme.muted, marginTop: 3 }]}>
+                Toglie ripetizioni ed esitazioni. Ogni tanto può saltare anche una parola utile.
+              </Text>
+            </View>
+            <Switch
+              value={localClean}
+              onValueChange={setLocalClean}
+              trackColor={{ true: theme.accent, false: theme.line }}
+              thumbColor={theme.surface}
+            />
+          </View>
+        ) : null}
       </>
     );
   };

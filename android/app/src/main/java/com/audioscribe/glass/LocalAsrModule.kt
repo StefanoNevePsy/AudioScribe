@@ -8,6 +8,7 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
+import android.os.SystemClock
 import android.view.WindowManager
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
@@ -26,6 +27,8 @@ import java.nio.FloatBuffer
 import java.nio.IntBuffer
 import java.nio.LongBuffer
 import java.security.MessageDigest
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -305,25 +308,30 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
   //  Trascrizione
   // ------------------------------------------------------------------
   @ReactMethod
-  fun transcribe(uriString: String, modelId: String, promise: Promise) {
+  fun transcribe(uriString: String, modelId: String, clean: Boolean, promise: Promise) {
     worker.execute {
       idleRelease?.cancel(false)
+      val started = SystemClock.elapsedRealtime()
       try {
         val m = model(modelId)
         if (!isInstalled(m)) {
           promise.reject("E_NO_MODEL", "Il modello locale non e scaricato. Scaricalo dalle Impostazioni.")
           return@execute
         }
+        // L'audio si decodifica mentre il modello si carica.
+        val audio = CompletableFuture.supplyAsync { decodeAudio(Uri.parse(uriString)) }
         if (loadedId != m.id) {
-          emitProgress(
-            if (m.kind == Kind.COHERE_2B) "Caricamento del modello…\nLa prima volta può volerci mezzo minuto"
-            else "Caricamento del modello…",
-          )
+          emitProgress("Caricamento del modello…")
           loadSessions(m)
         }
+        val loaded = SystemClock.elapsedRealtime()
 
         emitProgress("Decodifica audio…")
-        val (pcm, rate) = decodeAudio(Uri.parse(uriString))
+        val (pcm, rate) = try {
+          audio.get()
+        } catch (e: ExecutionException) {
+          throw e.cause ?: e
+        }
         if (pcm.isEmpty()) throw IllegalStateException("Il file audio e vuoto o non leggibile.")
         val wave = resampleTo16k(pcm, rate)
 
@@ -334,23 +342,53 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
             if (chunks.size == 1) "Trascrizione sul dispositivo…"
             else "Trascrizione sul dispositivo · parte ${i + 1} di ${chunks.size}",
           )
-          val text = recognize(wave.copyOfRange(start, end)).trim()
+          val text = recognize(wave.copyOfRange(start, end), clean).trim()
           if (text.isNotEmpty()) parts.add(text)
         }
         val text = parts.joinToString(" ")
         // I paragrafi sono un di piu: se falliscono, il testo resta comunque valido.
-        promise.resolve(runCatching { paragraphs.format(text, "it") }.getOrDefault(text))
+        val formatted = runCatching { paragraphs.format(text, "it") }.getOrDefault(text)
+        promise.resolve(
+          Arguments.createMap().apply {
+            putString("text", formatted)
+            putDouble("loadMs", (loaded - started).toDouble())
+            putDouble("totalMs", (SystemClock.elapsedRealtime() - started).toDouble())
+          },
+        )
       } catch (e: OutOfMemoryError) {
         releaseSessions()
         promise.reject("E_OOM", "Memoria insufficiente per la trascrizione locale.")
       } catch (e: Exception) {
         promise.reject("E_LOCAL_ASR", e.message ?: "Errore nella trascrizione locale.", e)
       } finally {
-        // Il modello resta pronto per il vocale successivo, ma non per sempre:
-        // il 2B tiene occupati quasi 3 GB di RAM.
-        idleRelease = worker.schedule({ releaseSessions() }, IDLE_MINUTES, TimeUnit.MINUTES)
+        scheduleRelease()
       }
     }
+  }
+
+  /** Carica il modello in anticipo, all'apertura dell'app, cosi e pronto quando serve. */
+  @ReactMethod
+  fun warmUp(modelId: String, promise: Promise) {
+    worker.execute {
+      idleRelease?.cancel(false)
+      try {
+        val m = model(modelId)
+        if (loadedId != m.id && isInstalled(m)) loadSessions(m)
+        promise.resolve(loadedId == m.id)
+      } catch (e: Throwable) {
+        // E solo un anticipo: un errore vero ricomparira, spiegato, alla trascrizione.
+        releaseSessions()
+        promise.resolve(false)
+      } finally {
+        scheduleRelease()
+      }
+    }
+  }
+
+  /** Il modello resta pronto per il vocale successivo, ma non per sempre. */
+  private fun scheduleRelease() {
+    idleRelease?.cancel(false)
+    idleRelease = worker.schedule({ releaseSessions() }, IDLE_MINUTES, TimeUnit.MINUTES)
   }
 
   /** In memoria sta un solo modello alla volta. */
@@ -361,11 +399,6 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
         opts.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         // Exynos 2200: 1 core X2 + 3 A710 + 4 A510. Usiamo i 4 core veloci.
         opts.setIntraOpNumThreads(4)
-        if (m.kind == Kind.COHERE_2B) {
-          // Niente riserva di memoria tra un blocco e l'altro: circa 200 MB in meno, stessa velocita.
-          opts.setCPUArenaAllocator(false)
-          opts.setMemoryPatternOptimization(false)
-        }
         preprocessor = env.createSession(readAsset("asr/nemo128.onnx"), opts)
         val dir = modelDir(m)
         when (m.kind) {
@@ -373,19 +406,49 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
           Kind.COHERE_NANO -> cohere = CohereTranscriber(
             env, CohereTranscriber.Layout.NANO,
             File(dir, "encoder-model.int8.onnx").path, File(dir, "decoder-model.int8.onnx").path,
-            File(dir, "vocab.txt"), opts,
+            File(dir, "vocab.txt"), opts, opts,
           )
-          Kind.COHERE_2B -> cohere = CohereTranscriber(
-            env, CohereTranscriber.Layout.SHERPA_2B,
-            File(dir, "encoder.onnx").path, File(dir, "decoder.onnx").path,
-            File(dir, "tokens.txt"), opts,
-          )
+          Kind.COHERE_2B -> cohere = loadCohere2B(dir, opts)
         }
       }
       loadedId = m.id
     } catch (e: Throwable) {
       releaseSessions()
       throw e
+    }
+  }
+
+  /**
+   * Di norma ONNX Runtime all'avvio ricopia tutti i pesi in un formato piu
+   * veloce da moltiplicare: per 2 GB di encoder e quasi tutta l'attesa. Qui li
+   * lascia nel file, mappato in memoria: si carica in meno della meta del tempo
+   * e Android puo riprendersi quella RAM. Il prezzo e circa mezzo secondo in
+   * piu per blocco. Il decoder, piccolo ma usato a ogni token, resta com'era.
+   */
+  private fun loadCohere2B(dir: File, decoderOptions: OrtSession.SessionOptions): CohereTranscriber {
+    // Deve stare accanto a decoder.onnx.data, da cui legge i pesi.
+    val decoderFile = File(dir, "decoder-fast.onnx")
+    decoderFile.writeBytes(readAsset("asr/cohere-2b-decoder.onnx"))
+    // Lettura in sequenza: molto piu rapida delle letture sparse che farebbe il primo blocco.
+    Thread {
+      runCatching {
+        FileInputStream(File(dir, "encoder.onnx.data")).use { input ->
+          val buf = ByteArray(4 shl 20)
+          while (input.read(buf) != -1) { /* basta portarlo nella cache di sistema */ }
+        }
+      }
+    }.start()
+    return OrtSession.SessionOptions().use { encoderOptions ->
+      encoderOptions.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+      encoderOptions.setIntraOpNumThreads(4)
+      encoderOptions.setCPUArenaAllocator(false)
+      encoderOptions.setMemoryPatternOptimization(false)
+      encoderOptions.addConfigEntry("session.disable_prepacking", "1")
+      CohereTranscriber(
+        env, CohereTranscriber.Layout.FULL_2B,
+        File(dir, "encoder.onnx").path, decoderFile.path, File(dir, "tokens.txt"),
+        encoderOptions, decoderOptions,
+      )
     }
   }
 
@@ -559,7 +622,7 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
     return cuts
   }
 
-  private fun recognize(wave: FloatArray): String {
+  private fun recognize(wave: FloatArray, clean: Boolean): String {
     val pre = preprocessor!!
     val (features, featShape, featLen) =
       OnnxTensor.createTensor(env, FloatBuffer.wrap(wave), longArrayOf(1, wave.size.toLong())).use { w ->
@@ -572,7 +635,7 @@ class LocalAsrModule(reactContext: ReactApplicationContext) :
       }
 
     cohere?.let {
-      return it.transcribe(features, featShape[2].toInt(), featLen.toInt(), "it")
+      return it.transcribe(features, featShape[2].toInt(), featLen.toInt(), "it", clean)
     }
 
     val enc = encoder!!

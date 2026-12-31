@@ -31,6 +31,9 @@ nell'APK) sono distribuiti con licenza Apache 2.0:
 https://huggingface.co/istupakov/cohere-transcribe-2.0-nano-onnx
 https://huggingface.co/sakurasui/cohere-transcribe-2.0-sherpa-onnx-int8
 
+cohere-2b-decoder.onnx e il grafo (senza pesi) del decoder del 2B, modificato
+per non ricopiare la cache a ogni token. Licenza Apache 2.0, come l'originale.
+
 tinypar.tpar (divisione in paragrafi) proviene da TinyASR di Telegram,
 licenza Apache 2.0 (testo in LICENSE-tinyasr.txt). TinyPar.kt e un port in
 Kotlin di src/tinypar.rs:

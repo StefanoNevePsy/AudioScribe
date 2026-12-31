@@ -35,7 +35,7 @@ export const LOCAL_MODELS: { id: LocalModelId; name: string; maker: string; abou
     id: 'cohere-2b-int8',
     name: 'Cohere 2B',
     maker: 'Cohere Transcribe 2.0 · 2 miliardi di parametri · int8',
-    about: 'Alta precisione: nei test in italiano circa metà degli errori di Parakeet, un terzo nel rumore. In cambio è più lento, impiega di più a caricarsi e usa circa 3 GB di RAM. Solo vocali in italiano.',
+    about: 'Alta precisione: nei test in italiano circa metà degli errori di Parakeet, un terzo nel rumore. In cambio è più lento degli altri. Solo vocali in italiano.',
   },
 ];
 
@@ -190,11 +190,15 @@ export const transcribeWithGemini = async (
 // ---------------------------------------------------------------------
 //  Locale: sul dispositivo, nessuna rete
 // ---------------------------------------------------------------------
-export const transcribeLocally = async (uri: string, modelId: LocalModelId, onStatus: OnStatus) => {
+export type LocalResult = { text: string; loadMs: number; totalMs: number };
+
+export const transcribeLocally = async (
+  uri: string, modelId: LocalModelId, clean: boolean, onStatus: OnStatus,
+): Promise<LocalResult> => {
   if (!LocalAsr) throw new Error('Trascrizione locale non disponibile su questo dispositivo.');
   const sub = localAsrEvents?.addListener('LocalAsrProgress', e => onStatus(e.message));
   try {
-    return (await LocalAsr.transcribe(normalizeUri(uri), modelId)) as string;
+    return await LocalAsr.transcribe(normalizeUri(uri), modelId, clean);
   } finally {
     sub?.remove();
   }

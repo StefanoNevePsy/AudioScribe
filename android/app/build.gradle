@@ -60,7 +60,8 @@ dependencies {
 
     // Trascrizione locale (Parakeet Ultra). Include gli operatori contrib come
     // MatMulNBits usati dall'encoder quantizzato int8.
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.31.0")
+    // Non scendere sotto la 1.32: la 1.31 impiegava 7 volte tanto ad aprire Cohere 2B.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
 
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")
